@@ -31,6 +31,18 @@ const MAX_ISSUE_BODY_SIZE = 65536;
 const MAX_SLEEP_SECONDS = 20;
 export const GH_API_URL = 'https://api.github.com';
 export const GH_GRAPHQL_URL = 'https://api.github.com';
+
+// Retry configuration for transient errors
+const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const DEFAULT_MAX_RETRIES = 3;
+const MAX_RETRY_DELAY_MS = 60000; // 60 seconds
+const RETRYABLE_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+]);
 type OctokitType = InstanceType<typeof Octokit>;
 
 import {logger as defaultLogger} from './util/logger';
@@ -50,6 +62,7 @@ import {Logger} from 'code-suggester/build/src/types';
 import {HttpsProxyAgent} from 'https-proxy-agent';
 import {HttpProxyAgent} from 'http-proxy-agent';
 import {PullRequestOverflowHandler} from './util/pull-request-overflow-handler';
+import {mergeUpdates} from './updaters/composite';
 
 // Extract some types from the `request` package.
 type RequestBuilderType = typeof request;
@@ -1287,8 +1300,12 @@ export class GitHub {
     updates: Update[],
     defaultBranch: string
   ): Promise<ChangeSet> {
+    // Sometimes multiple updates are proposed for the same file,
+    // such as when the manifest file is additionally changed by the
+    // node-workspace plugin. We need to merge these updates.
+    const mergedUpdates = mergeUpdates(updates);
     const changes = new Map();
-    for (const update of updates) {
+    for (const update of mergedUpdates) {
       let content: GitHubFileContents | undefined;
       try {
         content = await this.getFileContentsOnBranch(
@@ -1693,7 +1710,61 @@ function normalizePrefix(prefix: string) {
 }
 
 /**
- * Wrap an async method with error handling
+ * Determines if an error is retryable based on HTTP status codes
+ * or network error codes.
+ *
+ * @param error The error to check
+ * @returns true if the error is retryable
+ */
+function isRetryableError(error: unknown): boolean {
+  if (error instanceof RequestError) {
+    return RETRYABLE_STATUS_CODES.has(error.status);
+  }
+  // Network errors (ECONNRESET, ETIMEDOUT, etc.)
+  if (error instanceof Error && 'code' in error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return RETRYABLE_ERROR_CODES.has(code || '');
+  }
+  return false;
+}
+
+/**
+ * Calculates the delay before retrying a failed request.
+ * Respects the Retry-After header if present, otherwise uses
+ * exponential backoff with jitter.
+ *
+ * @param attempt The current attempt number (0-indexed)
+ * @param retryAfterHeader Optional Retry-After header value
+ * @returns Delay in milliseconds
+ */
+function getRetryDelayMs(
+  attempt: number,
+  retryAfterHeader?: string
+): number {
+  // Respect Retry-After header if present (for rate limiting)
+  if (retryAfterHeader) {
+    const seconds = parseInt(retryAfterHeader, 10);
+    if (!isNaN(seconds)) {
+      return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
+    }
+  }
+  // Exponential backoff with jitter: 2^attempt * 1000 + random(0-1000)
+  const baseDelay = Math.pow(2, attempt) * 1000;
+  const jitter = Math.random() * 1000;
+  return Math.min(baseDelay + jitter, MAX_RETRY_DELAY_MS);
+}
+
+/**
+ * Wrap an async method with error handling and automatic retries
+ * for transient errors.
+ *
+ * Retries are performed for:
+ * - HTTP 429 (Rate Limited) - respects Retry-After header
+ * - HTTP 500 (Internal Server Error)
+ * - HTTP 502 (Bad Gateway)
+ * - HTTP 503 (Service Unavailable)
+ * - HTTP 504 (Gateway Timeout)
+ * - Network errors (ECONNRESET, ETIMEDOUT, ENOTFOUND, ECONNREFUSED, EAI_AGAIN)
  *
  * @param fn Async function that can throw Errors
  * @param errorHandler An optional error handler for rethrowing custom exceptions
@@ -1704,17 +1775,51 @@ const wrapAsync = <T extends Array<any>, V>(
   errorHandler?: (e: Error) => void
 ) => {
   return async (...args: T): Promise<V> => {
-    try {
-      return await fn(...args);
-    } catch (e) {
-      if (errorHandler) {
-        errorHandler(e as GitHubAPIError);
+    let lastError: Error | undefined;
+
+    for (let attempt = 0; attempt <= DEFAULT_MAX_RETRIES; attempt++) {
+      try {
+        return await fn(...args);
+      } catch (e) {
+        lastError = e as Error;
+
+        // Allow custom error handling (e.g., for DuplicateReleaseError)
+        if (errorHandler) {
+          errorHandler(e as Error);
+        }
+
+        // Check if we should retry
+        const shouldRetry =
+          isRetryableError(e) && attempt < DEFAULT_MAX_RETRIES;
+
+        if (!shouldRetry) {
+          if (e instanceof RequestError) {
+            throw new GitHubAPIError(e);
+          }
+          throw e;
+        }
+
+        // Extract Retry-After header if available
+        const retryAfter = (e as RequestError).response?.headers?.[
+          'retry-after'
+        ] as string | undefined;
+        const delayMs = getRetryDelayMs(attempt, retryAfter);
+
+        // Log retry attempt (using console.warn as logger isn't available here)
+        console.warn(
+          `GitHub API request failed with ${
+            (e as RequestError).status || (e as NodeJS.ErrnoException).code
+          }, retrying in ${Math.round(delayMs / 1000)}s (attempt ${
+            attempt + 1
+          }/${DEFAULT_MAX_RETRIES})`
+        );
+
+        await sleepInMs(delayMs);
       }
-      if (e instanceof RequestError) {
-        throw new GitHubAPIError(e);
-      }
-      throw e;
     }
+
+    // This should never be reached, but TypeScript needs it
+    throw lastError;
   };
 };
 
